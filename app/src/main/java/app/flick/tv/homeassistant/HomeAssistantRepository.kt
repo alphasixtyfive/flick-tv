@@ -231,6 +231,15 @@ class HomeAssistantRepository(context: Context, scope: CoroutineScope) {
         return stream
     }
 
+    internal suspend fun cameraWebRtc(camera: String, play: suspend (CameraWebRtcSignaling) -> Unit) {
+        ready()
+        val (connection, epoch) = snapshot()
+        withCameraWebRtc(eventsClient, connection, camera) { signaling ->
+            if (epoch != generation.get()) throw HaException("Home Assistant changed")
+            play(signaling)
+        }
+    }
+
     suspend fun refresh() = withContext(Dispatchers.IO) {
         ready()
         val (connection, epoch) = synchronized(this@HomeAssistantRepository) {

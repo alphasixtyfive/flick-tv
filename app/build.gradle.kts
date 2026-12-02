@@ -24,8 +24,8 @@ android {
         applicationId = "app.flick.tv"
         minSdk = 26
         targetSdk = 35
-        versionCode = 237
-        versionName = "0.2.37"
+        versionCode = 238
+        versionName = "0.2.38"
     }
     buildFeatures { compose = true; buildConfig = true }
     signingConfigs {
@@ -67,8 +67,10 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer:1.6.1")
     implementation("androidx.media3:media3-exoplayer-hls:1.6.1")
     implementation("androidx.media3:media3-datasource-okhttp:1.6.1")
+    implementation("io.github.webrtc-sdk:android:150.7871.04")
     implementation("com.google.zxing:core:3.5.4")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
     testImplementation("org.json:json:20240303")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
     debugImplementation("androidx.compose.ui:ui-tooling")

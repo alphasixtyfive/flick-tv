@@ -6,6 +6,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.provider.Settings
+import app.flick.tv.homeassistant.CameraWebRtcSignaling
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
@@ -22,11 +23,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** Coordinates notification delivery and the live camera viewer. */
-class NotificationController(
+class NotificationController internal constructor(
     context: Context,
     private val scope: CoroutineScope,
     onNavigationFeedback: () -> Unit,
     private val cameraStream: suspend (String) -> String,
+    private val cameraWebRtc: suspend (String, suspend (CameraWebRtcSignaling) -> Unit) -> Unit,
     private val canOpenCamera: () -> Boolean,
     private val onAction: (NoticeAction) -> Unit,
 ) : AutoCloseable {
@@ -37,7 +39,7 @@ class NotificationController(
     private val images = NoticeImages()
     private val photoLoads = mutableMapOf<String, Job>()
     private val overlay = NoticeOverlay(this.context, onNavigationFeedback)
-    private val camera by lazy { CameraViewer(this.context, scope, cameraStream) }
+    private val camera by lazy { CameraViewer(this.context, scope, cameraStream, cameraWebRtc) }
     private enum class CameraHost { Launcher, Overlay }
     private var cameraHost: CameraHost? = null
     private var service: NotificationService? = null

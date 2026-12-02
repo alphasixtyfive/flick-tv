@@ -10,6 +10,11 @@ Source: [Google Sans Flex v5.000](https://github.com/googlefonts/googlesans-flex
 
 The app's AndroidX, Kotlin, Coil and OkHttp dependencies retain their respective licences.
 
+## WebRTC
+
+Camera playback uses the WebRTC Android SDK build distributed by [webrtc-sdk/android](https://github.com/webrtc-sdk/android).
+The WebRTC BSD licence is bundled in `app/src/main/assets/licenses/webrtc-bsd.txt`.
+
 ## ZXing
 
 The setup QR code uses ZXing Core 3.5.4, distributed under the Apache License 2.0.

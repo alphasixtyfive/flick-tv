@@ -1,6 +1,7 @@
 package app.flick.tv.homeassistant
 
-import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -45,44 +46,73 @@ internal object HaCamera {
     fun isEntity(value: String): Boolean = HaPolicy.domain(value) == "camera"
 }
 
-/** Use the same Home Assistant camera command as its frontend, with the TV's existing sign-in. */
-internal suspend fun requestCameraStream(client: OkHttpClient, credentials: HaCredentials, camera: String): String {
-    require(HaCamera.isEntity(camera))
-    val result = CompletableDeferred<String>()
+/** Uses a camera-owned socket so switching profiles or dismissing the viewer releases the subscription. */
+internal class HaCameraSocket(
+    private val socket: WebSocket,
+    private val messages: ReceiveChannel<JSONObject>,
+) {
+    fun send(id: Int, type: String, entity: String, fields: JSONObject = JSONObject()) {
+        val request = fields.put("id", id).put("type", type).put("entity_id", entity)
+        if (!socket.send(request.toString())) throw HaException("Home Assistant closed the camera request")
+    }
+
+    suspend fun receive(): JSONObject = messages.receive()
+
+    suspend fun result(id: Int): JSONObject? {
+        while (true) {
+            val reply = receive()
+            if (reply.optString("type") == "result" && reply.optInt("id") == id) {
+                return if (reply.optBoolean("success")) reply.optJSONObject("result") else null
+            }
+        }
+    }
+}
+
+internal suspend fun <T> withCameraSocket(
+    client: OkHttpClient,
+    credentials: HaCredentials,
+    read: suspend (HaCameraSocket) -> T,
+): T {
+    val messages = Channel<JSONObject>(64)
     val request = Request.Builder().url("${credentials.url}/api/websocket").build()
     val socket = client.newWebSocket(request, object : WebSocketListener() {
         override fun onMessage(webSocket: WebSocket, text: String) {
-            if (text.length > 16_384) {
-                result.completeExceptionally(HaException("Home Assistant returned an invalid camera response"))
+            if (text.length > 128 * 1024) {
+                messages.close(HaException("Home Assistant returned an invalid camera response"))
                 return
             }
             val message = runCatching { JSONObject(text) }.getOrNull() ?: return
-            when (message.optString("type")) {
-                "auth_required" -> webSocket.send(JSONObject().put("type", "auth")
-                    .put("access_token", credentials.token).toString())
-                "auth_ok" -> webSocket.send(JSONObject().put("id", 1).put("type", "camera/stream")
-                    .put("entity_id", camera).put("format", "hls").toString())
-                "auth_invalid" -> result.completeExceptionally(HaException("Home Assistant rejected sign-in"))
-                "result" -> if (message.optInt("id") == 1) {
-                    val path = message.optJSONObject("result")?.optString("url").orEmpty()
-                    val stream = path.takeIf { message.optBoolean("success") }?.let { HaCamera.streamUrl(credentials.url, it) }
-                    if (stream == null) result.completeExceptionally(HaException("Camera stream unavailable"))
-                    else result.complete(stream)
-                }
-            }
+            if (!messages.trySend(message).isSuccess) messages.close(HaException("Too many camera messages"))
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            result.completeExceptionally(HaException("Home Assistant is unavailable"))
+            messages.close(HaException("Home Assistant is unavailable"))
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-            result.completeExceptionally(HaException("Home Assistant closed the camera request"))
+            messages.close(HaException("Home Assistant closed the camera request"))
         }
     })
-    return try {
-        withTimeoutOrNull(8_000) { result.await() } ?: throw HaException("Camera request timed out")
+    try {
+        if (messages.receive().optString("type") != "auth_required" ||
+            !socket.send(JSONObject().put("type", "auth").put("access_token", credentials.token).toString()) ||
+            messages.receive().optString("type") != "auth_ok") {
+            throw HaException("Home Assistant rejected sign-in")
+        }
+        return read(HaCameraSocket(socket, messages))
     } finally {
+        messages.cancel()
         socket.cancel()
     }
+}
+
+internal suspend fun requestCameraStream(client: OkHttpClient, credentials: HaCredentials, camera: String): String {
+    require(HaCamera.isEntity(camera))
+    return withTimeoutOrNull(8_000) {
+        withCameraSocket(client, credentials) { connection ->
+            connection.send(1, "camera/stream", camera, JSONObject().put("format", "hls"))
+            val path = connection.result(1)?.optString("url").orEmpty()
+            HaCamera.streamUrl(credentials.url, path) ?: throw HaException("Camera stream unavailable")
+        }
+    } ?: throw HaException("Camera request timed out")
 }

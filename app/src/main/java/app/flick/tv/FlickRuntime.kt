@@ -63,6 +63,7 @@ class FlickRuntime(context: Context) {
     val notifications = NotificationController(context, scope,
         onNavigationFeedback = { navigationSounds.play(store.state.value.navigationSound) },
         cameraStream = { camera -> withAdultSession { homeAssistant.cameraStream(camera) } },
+        cameraWebRtc = { camera, play -> withAdultSession { homeAssistant.cameraWebRtc(camera, play) } },
         canOpenCamera = { !switchingProfile && canManage() && power.isInteractive && homeAssistant.displayPower.value != HaDisplayPower.Off },
     ) { action ->
         if (canManage()) scope.launch {
