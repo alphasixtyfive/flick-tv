@@ -22,12 +22,14 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.annotation.MainThread
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -39,15 +41,21 @@ import app.flick.tv.homeassistant.HaCamera
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
-import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.CacheControl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import org.webrtc.SurfaceViewRenderer
+
+private const val playbackTimeoutMillis = 15_000L
 
 /** Owns a single live video feed. */
 @OptIn(UnstableApi::class)
@@ -63,183 +71,174 @@ internal class CameraViewer(
     private val http = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
         .connectTimeout(4, TimeUnit.SECONDS).readTimeout(12, TimeUnit.SECONDS).build()
     private val freshPlaylist = CacheControl.Builder().noCache().noStore().build()
-    private var root: CameraFrame? = null
-    private var dialog: Dialog? = null
-    private var player: ExoPlayer? = null
-    private var request: Job? = null
-    private var deadline: Job? = null
+    private var popup: CameraPopup? = null
 
+    @MainThread
     fun show(title: String, camera: String, activity: Activity?, onBack: () -> Unit): Boolean {
         dismiss()
-        val frame = CameraFrame(activity ?: context, onBack).apply { setBackgroundColor(Color.BLACK) }
-        val texture = TextureView(frame.context)
-        frame.addView(texture, FrameLayout.LayoutParams(1, 1, Gravity.CENTER))
-        var videoAspectRatio = 0f
-        fun fitVideo() {
-            if (videoAspectRatio <= 0f || frame.width <= 0 || frame.height <= 0) return
-            val width = minOf(frame.width, (frame.height * videoAspectRatio).toInt()).coerceAtLeast(1)
-            val height = minOf(frame.height, (width / videoAspectRatio).toInt()).coerceAtLeast(1)
-            val layout = texture.layoutParams
-            if (layout.width != width || layout.height != height) {
-                texture.layoutParams = FrameLayout.LayoutParams(width, height, Gravity.CENTER)
-            }
-        }
-        frame.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> fitVideo() }
-        val status = label(frame.context, "Connecting…", 14f).apply {
-            setPadding(dp(14), dp(8), dp(14), dp(8))
-            background = pill(0xee16212a.toInt())
-            accessibilityLiveRegion = TextView.ACCESSIBILITY_LIVE_REGION_POLITE
-        }
-        val heading = LinearLayout(frame.context).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(48), dp(28), dp(48), dp(22))
-            background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0xe6080d15.toInt(), Color.TRANSPARENT))
-            val back = control(frame.context, "‹  Back", onBack)
-            addView(back, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)))
-            addView(label(frame.context, title.ifBlank { "Camera" }, 22f).apply { maxLines = 1 },
-                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(16) })
-            addView(status)
-            back.post { if (root === frame) back.requestFocus() }
-        }
-        frame.addView(heading, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP))
-        root = frame
+        val frame = CameraFrame(activity ?: context, title, onBack)
+        val dialog = activity?.let { Dialog(it, R.style.Theme_Flick) }
+        // Post playback cleanup to Main rather than releasing inside a Media3 callback.
+        val playback = scope.launch(Dispatchers.Main, start = CoroutineStart.LAZY) { playCamera(frame, camera) }
+        popup = CameraPopup(frame, dialog, playback)
         try {
-            if (activity == null) {
+            if (dialog == null) {
                 val params = WindowManager.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
                     WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN, PixelFormat.OPAQUE)
                     .apply { setTitle("Flick camera") }
                 windows.addView(frame, params)
             } else {
-                val window = Dialog(activity, R.style.Theme_Flick)
-                dialog = window
-                window.setContentView(frame)
-                window.setOnCancelListener { if (root === frame) onBack() }
-                window.show()
-                window.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                dialog.setContentView(frame)
+                dialog.setOnDismissListener { frame.close() }
+                dialog.show()
+                dialog.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
             }
         } catch (_: RuntimeException) {
             dismiss()
             return false
         }
-        var hasVideo = false
-        val live = SpannableString("●  Live").apply {
-            setSpan(ForegroundColorSpan(Color.rgb(119, 227, 173)), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        }
-        fun unavailable() {
-            if (root !== frame) return
-            deadline?.cancel()
-            player?.release()
-            player = null
-            status.text = "Camera unavailable"
-        }
-        request = scope.launch {
-            try {
-                playWebRtc(frame, camera) {
-                    if (root === frame) status.text = live
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (problem: Exception) {
-                Log.i("FlickTvCamera", "WebRTC ended (${problem.javaClass.simpleName})")
-            } catch (_: LinkageError) {
-                Log.i("FlickTvCamera", "WebRTC runtime unavailable")
-            }
-            if (root !== frame) return@launch
-            status.text = "Connecting…"
-            val hlsStarted = SystemClock.elapsedRealtime()
-            val url = try { stream(camera) } catch (cancelled: CancellationException) { throw cancelled }
-                catch (_: Exception) { unavailable(); return@launch }
-            if (root !== frame) return@launch
-            try {
-                val origin = url.toHttpUrl()
-                val client = http.newBuilder().addInterceptor { chain ->
-                    val request = chain.request()
-                    if (!HaCamera.sameOrigin(origin, request.url)) throw IOException("Unexpected camera stream host")
-                    chain.proceed(if (request.url.encodedPath.endsWith(".m3u8", ignoreCase = true))
-                        request.newBuilder().cacheControl(freshPlaylist).build() else request)
-                }.build()
-                val factory = HlsMediaSource.Factory(OkHttpDataSource.Factory(client))
-                val buffer = DefaultLoadControl.Builder().setBufferDurationsMs(10_000, 20_000, 500, 1_500).build()
-                val video = ExoPlayer.Builder(context).setLoadControl(buffer).build()
-                player = video
-                video.trackSelectionParameters = video.trackSelectionParameters.buildUpon()
-                    .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
-                    .build()
-                video.setVideoTextureView(texture)
-                video.addListener(object : Player.Listener {
-                    private val window = Timeline.Window()
-                    private var checkedStartup = false
-                    private var recoveringLiveWindow = false
-
-                    override fun onTimelineChanged(timeline: Timeline, reason: Int) {
-                        val index = video.currentMediaItemIndex
-                        if (checkedStartup || hasVideo || index !in 0 until timeline.windowCount) return
-                        timeline.getWindow(index, window)
-                        if (!window.isLive || !window.isDynamic || !window.isSeekable || window.durationMs <= 0L) return
-                        checkedStartup = true
-                        cameraHlsStart(window.durationMs, window.defaultPositionMs, video.currentPosition)?.let { video.seekTo(it) }
-                    }
-
-                    override fun onVideoSizeChanged(size: androidx.media3.common.VideoSize) {
-                        if (root !== frame || size.width <= 0 || size.height <= 0) return
-                        videoAspectRatio = size.width * size.pixelWidthHeightRatio / size.height
-                        fitVideo()
-                    }
-
-                    override fun onRenderedFirstFrame() {
-                        if (root === frame) {
-                            recoveringLiveWindow = false
-                            if (!hasVideo) {
-                                val offset = video.currentLiveOffset.takeUnless { it == C.TIME_UNSET }
-                                val behind = video.duration.takeUnless { it == C.TIME_UNSET }
-                                    ?.let { (it - video.currentPosition).coerceAtLeast(0) }
-                                Log.i("FlickTvCamera", "hls_first_frame startup_ms=${SystemClock.elapsedRealtime() - hlsStarted} live_offset_ms=$offset playlist_behind_ms=$behind")
-                            }
-                            deadline?.cancel()
-                            hasVideo = true
-                            status.text = live
-                        }
-                    }
-
-                    override fun onPlaybackStateChanged(state: Int) {
-                        if (root !== frame) return
-                        when (state) {
-                            Player.STATE_BUFFERING -> {
-                                status.text = "Connecting…"
-                                if (hasVideo) {
-                                    deadline?.cancel()
-                                    deadline = scope.launch { delay(15_000); unavailable() }
-                                }
-                            }
-                            Player.STATE_READY -> if (hasVideo) {
-                                deadline?.cancel()
-                                status.text = live
-                            }
-                            Player.STATE_ENDED -> scope.launch { unavailable() }
-                        }
-                    }
-
-                    override fun onPlayerError(error: PlaybackException) {
-                        if (root !== frame) return
-                        if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW && !recoveringLiveWindow) {
-                            recoveringLiveWindow = true
-                            video.seekToDefaultPosition()
-                            video.prepare()
-                        } else scope.launch { unavailable() }
-                    }
-                })
-                deadline = scope.launch { delay(15_000); unavailable() }
-                val item = MediaItem.Builder().setUri(url)
-                    .setLiveConfiguration(MediaItem.LiveConfiguration.Builder().setTargetOffsetMs(1_000).build()).build()
-                video.setMediaSource(factory.createMediaSource(item))
-                video.playWhenReady = true
-                video.prepare()
-            } catch (_: RuntimeException) { unavailable() }
-        }
+        playback.start()
         return true
     }
 
-    private suspend fun playWebRtc(frame: FrameLayout, camera: String, onLive: () -> Unit) = coroutineScope {
+    private suspend fun playCamera(frame: CameraFrame, camera: String) {
+        try {
+            playWebRtc(frame, camera)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (problem: Exception) {
+            Log.i("FlickTvCamera", "WebRTC ended (${problem.javaClass.simpleName})")
+        } catch (_: LinkageError) {
+            Log.i("FlickTvCamera", "WebRTC runtime unavailable")
+        }
+
+        if (!isCurrent(frame)) return
+        frame.showConnecting()
+        try {
+            playHls(frame, camera)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (problem: Exception) {
+            Log.i("FlickTvCamera", "HLS ended (${problem.javaClass.simpleName})")
+        }
+        if (isCurrent(frame)) frame.showUnavailable()
+    }
+
+    private suspend fun playHls(frame: CameraFrame, camera: String) = coroutineScope {
+        val startedAt = SystemClock.elapsedRealtime()
+        val source = cameraHlsSource(stream(camera))
+        ensureActive()
+        val buffer = DefaultLoadControl.Builder().setBufferDurationsMs(10_000, 20_000, 500, 1_500).build()
+        val video = ExoPlayer.Builder(context).setLoadControl(buffer).build()
+        val finished = CompletableDeferred<Unit>()
+        val frames = CameraHlsFrames()
+        var deadline: Job? = null
+
+        fun startDeadline() {
+            if (deadline?.isActive == true) return
+            deadline = launch {
+                delay(playbackTimeoutMillis)
+                finished.complete(Unit)
+            }
+        }
+
+        fun clearDeadline() {
+            deadline?.cancel()
+            deadline = null
+        }
+
+        val listener = object : Player.Listener {
+            private val window = Timeline.Window()
+            private var checkedStartupPosition = false
+            private val active get() = isCurrent(frame) && !finished.isCompleted
+
+            override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+                val index = video.currentMediaItemIndex
+                if (!active || checkedStartupPosition || frames.hasRendered || index !in 0 until timeline.windowCount) return
+                timeline.getWindow(index, window)
+                if (!window.isLive || !window.isDynamic || !window.isSeekable || window.durationMs <= 0L) return
+                checkedStartupPosition = true
+                cameraHlsStart(window.durationMs, window.defaultPositionMs, video.currentPosition)?.let { video.seekTo(it) }
+            }
+
+            override fun onVideoSizeChanged(size: VideoSize) {
+                if (active && size.width > 0 && size.height > 0) {
+                    frame.updateVideoAspectRatio(size.width * size.pixelWidthHeightRatio / size.height)
+                }
+            }
+
+            override fun onRenderedFirstFrame() {
+                if (!active) return
+                clearDeadline()
+                if (frames.renderedFrame()) {
+                    val offset = video.currentLiveOffset.takeUnless { it == C.TIME_UNSET }
+                    val behind = video.duration.takeUnless { it == C.TIME_UNSET }
+                        ?.let { (it - video.currentPosition).coerceAtLeast(0) }
+                    Log.i("FlickTvCamera", "hls_first_frame startup_ms=${SystemClock.elapsedRealtime() - startedAt} live_offset_ms=$offset playlist_behind_ms=$behind")
+                }
+                frame.showLive()
+            }
+
+            override fun onPlaybackStateChanged(state: Int) {
+                if (!active) return
+                when (state) {
+                    Player.STATE_ENDED -> finished.complete(Unit)
+                    Player.STATE_BUFFERING -> {
+                        startDeadline()
+                        if (frames.hasRendered) frame.showBuffering()
+                    }
+                    Player.STATE_READY -> if (frames.readyIsLive) {
+                        clearDeadline()
+                        frame.showLive()
+                    }
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                if (!active) return
+                if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW && frames.beginRecovery()) {
+                    startDeadline()
+                    frame.showBuffering()
+                    video.seekToDefaultPosition()
+                    video.prepare()
+                } else {
+                    finished.complete(Unit)
+                }
+            }
+        }
+
+        try {
+            video.trackSelectionParameters = video.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
+                .build()
+            video.setVideoTextureView(frame.texture)
+            video.addListener(listener)
+            startDeadline()
+            video.setMediaSource(source)
+            video.playWhenReady = true
+            video.prepare()
+            finished.await()
+        } finally {
+            clearDeadline()
+            video.removeListener(listener)
+            video.release()
+        }
+    }
+
+    private fun cameraHlsSource(url: String): HlsMediaSource {
+        val origin = url.toHttpUrl()
+        val client = http.newBuilder().addInterceptor { chain ->
+            val request = chain.request()
+            if (!HaCamera.sameOrigin(origin, request.url)) throw IOException("Unexpected camera stream host")
+            chain.proceed(if (request.url.encodedPath.endsWith(".m3u8", ignoreCase = true))
+                request.newBuilder().cacheControl(freshPlaylist).build() else request)
+        }.build()
+        val item = MediaItem.Builder().setUri(url)
+            .setLiveConfiguration(MediaItem.LiveConfiguration.Builder().setTargetOffsetMs(1_000).build()).build()
+        return HlsMediaSource.Factory(OkHttpDataSource.Factory(client)).createMediaSource(item)
+    }
+
+    private suspend fun playWebRtc(frame: CameraFrame, camera: String) = coroutineScope {
         val started = SystemClock.elapsedRealtime()
         val startup = launch {
             delay(8_000)
@@ -247,7 +246,7 @@ internal class CameraViewer(
         }
         try {
             webRtc(camera) { signaling ->
-                if (root !== frame) return@webRtc
+                if (!isCurrent(frame)) return@webRtc
                 val renderer = SurfaceViewRenderer(frame.context)
                 frame.addView(renderer, 0, FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -255,27 +254,25 @@ internal class CameraViewer(
                     playCameraWebRtc(context, renderer, signaling) {
                         startup.cancel()
                         Log.i("FlickTvCamera", "WebRTC first frame in ${SystemClock.elapsedRealtime() - started} ms")
-                        onLive()
+                        if (isCurrent(frame)) frame.showLive()
                     }
                 } finally { frame.removeView(renderer) }
             }
         } finally { startup.cancel() }
     }
 
+    @MainThread
     fun dismiss() {
-        val view = root
-        root = null
-        request?.cancel()
-        request = null
-        deadline?.cancel()
-        deadline = null
-        player?.release()
-        player = null
-        val window = dialog
-        dialog = null
-        if (window != null) window.dismiss()
-        else if (view != null) runCatching { windows.removeViewImmediate(view) }
+        val current = popup ?: return
+        popup = null
+        current.playback.cancel()
+        if (current.dialog != null) current.dialog.dismiss()
+        else runCatching { windows.removeViewImmediate(current.frame) }
     }
+
+    private fun isCurrent(frame: CameraFrame) = popup?.frame === frame
+
+    private class CameraPopup(val frame: CameraFrame, val dialog: Dialog?, val playback: Job)
 
     private fun dp(value: Int) = (value * density + .5f).toInt()
     private fun label(context: Context, value: String, size: Float) = TextView(context).apply {
@@ -305,12 +302,84 @@ internal class CameraViewer(
         cornerRadius = dp(64).toFloat()
     }
 
-    private class CameraFrame(context: Context, private val onBack: () -> Unit) : FrameLayout(context) {
+    private inner class CameraFrame(context: Context, title: String, private val onBack: () -> Unit) : FrameLayout(context) {
+        val texture = TextureView(context)
+        private var videoAspectRatio = 0f
+        private val status = label(context, "Connecting…", 14f).apply {
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            background = pill(0xee16212a.toInt())
+            accessibilityLiveRegion = TextView.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        private val live = SpannableString("●  Live").apply {
+            setSpan(ForegroundColorSpan(Color.rgb(119, 227, 173)), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+
+        init {
+            setBackgroundColor(Color.BLACK)
+            addView(texture, LayoutParams(1, 1, Gravity.CENTER))
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> fitVideo() }
+            val back = control(context, "‹  Back", ::close)
+            val heading = LinearLayout(context).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(48), dp(28), dp(48), dp(22))
+                background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0xe6080d15.toInt(), Color.TRANSPARENT))
+                addView(back, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)))
+                addView(label(context, title.ifBlank { "Camera" }, 22f).apply { maxLines = 1 },
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(16) })
+                addView(status)
+            }
+            addView(heading, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP))
+            back.post { if (isCurrent(this)) back.requestFocus() }
+        }
+
+        fun close() { if (isCurrent(this)) onBack() }
+
+        fun showConnecting() { status.text = "Connecting…" }
+        fun showBuffering() { status.text = "Buffering…" }
+        fun showLive() { status.text = live }
+        fun showUnavailable() { status.text = "Camera unavailable" }
+
+        fun updateVideoAspectRatio(aspectRatio: Float) {
+            videoAspectRatio = aspectRatio
+            fitVideo()
+        }
+
+        private fun fitVideo() {
+            if (videoAspectRatio <= 0f || width <= 0 || height <= 0) return
+            val videoWidth = minOf(width, (height * videoAspectRatio).toInt()).coerceAtLeast(1)
+            val videoHeight = minOf(height, (videoWidth / videoAspectRatio).toInt()).coerceAtLeast(1)
+            val layout = texture.layoutParams
+            if (layout.width != videoWidth || layout.height != videoHeight) {
+                texture.layoutParams = LayoutParams(videoWidth, videoHeight, Gravity.CENTER)
+            }
+        }
+
         override fun dispatchKeyEvent(event: KeyEvent): Boolean {
             if (event.keyCode != KeyEvent.KEYCODE_BACK) return super.dispatchKeyEvent(event)
-            if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) onBack()
+            if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) close()
             return true
         }
+    }
+}
+
+/** A ready player can resume after ordinary buffering. Starting and re-seeking need a frame. */
+internal class CameraHlsFrames {
+    var hasRendered = false
+        private set
+    private var recovering = false
+    val readyIsLive get() = hasRendered && !recovering
+
+    fun renderedFrame(): Boolean {
+        val firstFrame = !hasRendered
+        hasRendered = true
+        recovering = false
+        return firstFrame
+    }
+
+    fun beginRecovery(): Boolean {
+        if (recovering) return false
+        recovering = true
+        return true
     }
 }
 
